@@ -41,7 +41,7 @@ import {
   type BridgeCommand,
 } from './commands.ts'
 import { StreamingCard } from './card/streaming.ts'
-import { buildFooterInput } from './card/footer.ts'
+import { buildFooterInput, shortModelId } from './card/footer.ts'
 import { LarkCardTransport, type LarkCardTransportOptions } from './card/transport.ts'
 import { FeishuAskUser, type AskTransport } from './ask.ts'
 import { ApprovalMemory, FeishuApprovals } from './approvals.ts'
@@ -427,7 +427,7 @@ export function createRuntime(
         // footer shortens it, plus the reasoning-round and tool counts.
         panelModel: () => {
           const model = agent.options?.model || read().model || undefined
-          return model ? model.replace(/^auto\//, '') : undefined
+          return model ? shortModelId(model) : undefined
         },
         panelRounds: () => state.rounds,
         replyToMessageId,

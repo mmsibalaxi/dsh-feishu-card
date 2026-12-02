@@ -119,7 +119,9 @@ describe('buildFooterInput', () => {
 
   it('drops a routing-group prefix but keeps an explicit provider', () => {
     expect(formatModel('auto/step-5-preview')).toBe('step-5-preview')
+    expect(formatModel('group/deepseek-flash')).toBe('deepseek-flash')
     expect(formatModel('magpie/auto/step-5-preview')).toBe('magpie/auto/step-5-preview')
+    expect(formatModel('workbuddy/glm-5.4')).toBe('workbuddy/glm-5.4')
     expect(formatModel(undefined)).toBeUndefined()
   })
 })

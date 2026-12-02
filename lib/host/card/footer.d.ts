@@ -14,11 +14,20 @@ export declare function formatContext(used: number, window: number | undefined):
 /**
  * Shorten a model id for the footer.
  *
- * A routing group spells its model `auto/step-5-preview`; the group prefix says
- * nothing to the person reading the card, so it is dropped. An explicit
- * `provider/model` keeps both halves, which do carry meaning.
+ * A routing group spells its model `auto/step-5-preview` or
+ * `group/deepseek-flash`; the group prefix says nothing to the person reading
+ * the card, so it is dropped. An explicit `provider/model` keeps both halves,
+ * which do carry meaning.
  */
 export declare function formatModel(model: string | undefined): string | undefined;
+/**
+ * Drop one leading routing-group namespace.
+ *
+ * Only `auto/` and `group/` are route-local prefixes the card reader cannot use
+ * — every other leading segment (`workbuddy/`, `codearts/`, `magpie/`, …) names
+ * the provider that serves the model, so it stays.
+ */
+export declare function shortModelId(model: string): string;
 /** `↑ 1.2k ↓ 340` (+ cache when present). */
 export declare function formatTokens(usage: {
     uncachedInputTokens?: number;
