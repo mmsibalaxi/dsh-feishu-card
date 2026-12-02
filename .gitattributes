@@ -1,0 +1,5 @@
+# Keep checkouts byte-identical across platforms. The committed source maps
+# embed `sourcesContent`, so a CRLF checkout on Windows makes `npm run build`
+# rewrite lib/*.map (different bytes for the same source) and fails the
+# "committed lib is up to date" CI step. LF everywhere fixes that.
+* text=auto eol=lf
