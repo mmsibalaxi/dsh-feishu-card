@@ -36,6 +36,16 @@ const asSessionId = (id: string) => id as unknown as SessionId
 const asMessageId = (id: string) => id as unknown as MessageId
 
 /**
+ * Prompt order of the `feishu:channel` section.
+ *
+ * Sits right after the core's `DEPLOYMENT_PERSONA_SUFFIX` (10200) so the chat
+ * facts keep their historical position at the tail of the prompt. It must be a
+ * concrete number: core 0.3.0 persists `order` into the `system/message` event,
+ * which rejects `undefined` as non-JSON-serializable.
+ */
+const CHANNEL_SECTION_ORDER = 10300
+
+/**
  * Everything this agent's scoped prompt hook needs: the model route it was
  * created with and the Feishu facts of its conversation.
  */
@@ -53,6 +63,7 @@ interface SelectionRef {
  * and uses it for `applyConfiguredRoute()`. Present ⇒ we may switch routes.
  */
 interface AgentModelHandle {
+  current?: () => ModelSelection | undefined
   select(next: ModelSelection): void | Promise<void>
 }
 
@@ -63,12 +74,32 @@ function routeKey(selection: { provider?: string; model?: string; reasoningEffor
   return `${selection.provider}/${selection.model}${effort}`
 }
 
-/** The route one live agent is actually using, as the same string. */
-function agentRouteKey(agent: Agent): string {
-  const options = agent.options as
+/**
+ * Read the route a live agent is actually using.
+ *
+ * Core >= 0.3.0 records switches via `agent.model.select()` and updates
+ * `agent.model.current()` while leaving construction-time `agent.options`
+ * frozen; older cores and test fakes lack `current()` and expose only
+ * `agent.options`.
+ */
+export function agentSelection(
+  agent: Agent,
+): { provider?: string; model?: string; reasoningEffort?: string } | undefined {
+  const model = (agent as unknown as { model?: AgentModelHandle }).model
+  try {
+    const live = model?.current?.()
+    if (live?.provider && live.model) return live
+  } catch {
+    // Partial mock: fall back to agent.options.
+  }
+  return agent.options as
     | { provider?: string; model?: string; reasoningEffort?: string }
     | undefined
-  return routeKey(options)
+}
+
+/** The route one live agent is actually using, as the same string. */
+function agentRouteKey(agent: Agent): string {
+  return routeKey(agentSelection(agent))
 }
 
 /**
@@ -130,10 +161,17 @@ function pinSelection(
 function installPromptModelVariables(agentCtx: Context, selection: SelectionRef) {
   return agentCtx.on('system-prompt/assemble', async (_assembly, context, next) => {
     // The agent's LIVE route wins over our own record: switching the model from
-    // the chat UI changes `agent.options` without touching this plugin, and the
-    // prompt must not then claim the old model (2026-11-16).
+    // the chat UI updates `modelSelection` / `agent.model.current()` (and on
+    // older cores `agent.options`) without touching this plugin, so the prompt
+    // must not then claim the old model.
+    const ctxModel = (context as { modelSelection?: ModelSelection } | undefined)?.modelSelection
     const liveAgent = (context as { agent?: Agent } | undefined)?.agent
-    const live = liveAgent?.options
+    const live =
+      ctxModel?.provider && ctxModel.model
+        ? ctxModel
+        : liveAgent
+          ? agentSelection(liveAgent)
+          : undefined
     const selected =
       live?.provider && live.model
         ? { provider: live.provider, model: live.model }
@@ -143,11 +181,27 @@ function installPromptModelVariables(agentCtx: Context, selection: SelectionRef)
     // this listener is scoped to the agent, so the facts cannot leak into
     // another conversation, and `interpolate: false` keeps our literal text out
     // of `{{variable}}` expansion.
+    //
+    // `order` is REQUIRED, not cosmetic. Core 0.3.0 copies every assembled
+    // section's `order` into `system/message`'s `source.sections`, and that
+    // event must be losslessly JSON-serializable (`snapshotJsonValue` in
+    // dsh-session-store). An omitted `order` arrives as `undefined` and fails
+    // the whole turn instantly with
+    //
+    //   session event "system/message" carries non-JSON-serializable data
+    //
+    // (live failure 2026-12-14; `variables` are NOT implicated — they only feed
+    // `{{...}}` interpolation and never reach the event payload).
     const channel = selection.channel
     const sections = channel
       ? [
           ...assembled.sections,
-          { name: 'feishu:channel', text: channelPrompt(channel), interpolate: false },
+          {
+            name: 'feishu:channel',
+            order: CHANNEL_SECTION_ORDER,
+            text: channelPrompt(channel),
+            interpolate: false,
+          },
         ]
       : assembled.sections
     if (selected === undefined) return { ...assembled, sections }
@@ -453,31 +507,78 @@ export class FeishuBridge {
     return next
   }
 
+  /**
+   * Wait out a turn this bridge did not start in the same session.
+   *
+   * `enqueue` only orders Feishu requests: a turn typed in the DSH Web UI
+   * drives the same Agent directly, so a Feishu message can arrive mid-turn.
+   * `agent.followup` then merely queues the message for the next turn. If this
+   * bridge creates its card and session listeners now, they watch the foreign
+   * turn's events and settle on its answer (live bug 2026-12-15).
+   */
+  private async waitForAgentIdle(agent: Agent): Promise<void> {
+    const state = agent as unknown as { status?: string; whenIdle?: () => Promise<void> }
+    while (state.status === 'running' && typeof state.whenIdle === 'function') {
+      trace('wait-for-idle', { sessionId: agent.id })
+      await state.whenIdle()
+    }
+  }
+
   async handleMessage(request: TurnRequest): Promise<TurnResult> {
     return this.enqueue(request.sessionKey, async () => {
-      // A stale conversation starts over before anything else looks at it, so a
-      // resumed log from yesterday never leaks into today's answer (2026-11-16).
+      // A stale or archived conversation starts over before anything else looks
+      // at it (and before any card is created), so a resumed log from yesterday
+      // never leaks into today's answer and an archived session never costs an
+      // extra "please send again" round trip.
       const rolled = await this.rollSession(request.sessionKey)
       if (rolled) request = { ...request, resetNotice: resetNotice(rolled, this.options.resetPolicy?.() ?? { idleHours: 0, dailyHour: -1 }) }
-      let live = await this.ensureAgent(request.sessionKey, request.chatId, request)
-      // A live agent's route is fixed when it is built, so a panel edit (or the
-      // host's default) only reached FRESH sessions — every running conversation
-      // kept the old model until dsh itself restarted (user report 2026-11-16).
-      // Re-check on every turn: pin the wanted route, or rebuild the agent.
-      live = await this.enforceRoute(request.sessionKey, live, request.chatId)
-      this.running.add(request.sessionKey)
-      if (request.senderOpenId) this.turnOwners.set(request.sessionKey, request.senderOpenId)
-      try {
-        return await this.runTurn(live.handle.agent, request)
-      } finally {
-        this.running.delete(request.sessionKey)
-        this.turnOwners.delete(request.sessionKey)
-        // The idle clock runs from the last message, not from session creation.
-        await this.touchSession(request.sessionKey)
-        // A `/model` switch mid-turn could not swap the live agent (its model
-        // is fixed at creation); rebuild it now that the turn has settled.
-        if (this.staleModel.delete(request.sessionKey)) await this.dropLive(request.sessionKey)
+      const archived = await this.dropIfArchived(request.sessionKey)
+      if (archived && !request.resetNotice) {
+        request = { ...request, resetNotice: '（原会话已在 Harness 中归档，已自动开启新会话继续）' }
       }
+
+      // Retry once if the host still vetoes the turn (e.g. a profile without
+      // workspaceRegistry, or a session archived right before step/start).
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        let live = await this.ensureAgent(request.sessionKey, request.chatId, request)
+        // A live agent's route is fixed when it is built, so a panel edit (or the
+        // host's default) only reached FRESH sessions — every running conversation
+        // kept the old model until dsh itself restarted (user report 2026-11-16).
+        // Re-check on every turn: pin the wanted route, or rebuild the agent.
+        live = await this.enforceRoute(request.sessionKey, live, request.chatId)
+        // A turn from the DSH Web UI shares this Agent but never passes through
+        // this queue. Let it finish before this message's own turn can start.
+        await this.waitForAgentIdle(live.handle.agent)
+        this.running.add(request.sessionKey)
+        if (request.senderOpenId) this.turnOwners.set(request.sessionKey, request.senderOpenId)
+        let result: TurnResult
+        try {
+          result = await this.runTurn(live.handle.agent, request, {
+            retryOnBlocked: attempt === 0,
+          })
+        } finally {
+          this.running.delete(request.sessionKey)
+          this.turnOwners.delete(request.sessionKey)
+          // The idle clock runs from the last message, not from session creation.
+          await this.touchSession(request.sessionKey)
+          // A `/model` switch mid-turn could not swap the live agent (its model
+          // is fixed at creation); rebuild it now that the turn has settled.
+          if (this.staleModel.delete(request.sessionKey)) await this.dropLive(request.sessionKey)
+        }
+        if (result.reason !== 'blocked') return result
+        await this.reset(request.sessionKey)
+        if (attempt === 0) {
+          trace('turn-blocked-retry', { sessionKey: request.sessionKey })
+          request = {
+            ...request,
+            resetNotice: request.resetNotice ?? '（原会话已被 Harness 归档或宿主拦截，已自动开启新会话继续）',
+          }
+          continue
+        }
+        return result
+      }
+      /* v8 ignore next -- the two-attempt loop above always returns */
+      throw new Error('unreachable')
     })
   }
 
@@ -618,6 +719,64 @@ export class FeishuBridge {
   }
 
   /**
+   * Drop a conversation's live agent, route state, and persisted session mapping.
+   *
+   * Shared by `/new`, idle/daily rollovers, and archived-session recovery so
+   * none of them can diverge or leak stale state.
+   */
+  private async clearSession(sessionKey: string): Promise<boolean> {
+    await this.options.store.load()
+    const had = this.live.has(sessionKey) || this.options.store.get(sessionKey) !== undefined
+    // Mark it unusable synchronously: `store.remove` is an async write, so a
+    // message arriving in between would otherwise resume the very session we
+    // are dropping (an archived one blocks forever).
+    this.poisoned.add(sessionKey)
+    // A fresh conversation follows the CONFIGURED route again: a `/model` pickup
+    // is scoped to the conversation it was typed in, and letting it survive
+    // /new meant the panel default could never take effect there (2026-11-16).
+    this.modelOverrides.delete(sessionKey)
+    this.routed.delete(sessionKey)
+    this.seenRoute.delete(sessionKey)
+    // `settleTurn: false` — reset may run around a finishing turn whose own
+    // result must not be replaced by a stop.
+    await this.stop(sessionKey, { settleTurn: false })
+    await this.options.store.remove(sessionKey)
+    this.poisoned.delete(sessionKey)
+    return had
+  }
+
+  /** Whether the host's workspace registry marks `sessionId` archived. */
+  private isSessionArchived(sessionId: string | undefined): boolean {
+    if (!sessionId) return false
+    try {
+      const registry = this.ctx.get('workspaceRegistry') as
+        | { archivedSessionIds?: readonly string[] }
+        | undefined
+      return Boolean(registry?.archivedSessionIds?.includes(sessionId))
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Drop an archived session before creating any card or calling the agent, so
+   * the user's message runs straight on a new session on the first try.
+   */
+  private async dropIfArchived(sessionKey: string): Promise<boolean> {
+    await this.options.store.load()
+    const sessionId =
+      this.live.get(sessionKey)?.handle.agent.id ??
+      this.options.store.get(sessionKey)?.sessionId
+    if (!this.isSessionArchived(sessionId)) return false
+    this.ctx.logger.info(
+      `feishu-card: ${sessionKey} (${sessionId}) was archived; starting a new session`,
+    )
+    trace('session-archived-reset', { sessionKey, sessionId })
+    await this.clearSession(sessionKey)
+    return true
+  }
+
+  /**
    * Drop a conversation's session when the reset policy says it is stale.
    *
    * Called at the head of every turn. A live agent holds the context in memory,
@@ -634,15 +793,7 @@ export class FeishuBridge {
     if (!reason) return undefined
     this.ctx.logger.info(`feishu-card: ${sessionKey} starts a new session (${reason})`)
     trace('session-rolled', { sessionKey, reason })
-    // Same bookkeeping as /new, minus the user-facing confirmation: the pickup
-    // from /model must not survive a rollover either.
-    this.poisoned.add(sessionKey)
-    this.modelOverrides.delete(sessionKey)
-    this.routed.delete(sessionKey)
-    this.seenRoute.delete(sessionKey)
-    await this.stop(sessionKey, { settleTurn: false })
-    await this.options.store.remove(sessionKey)
-    this.poisoned.delete(sessionKey)
+    await this.clearSession(sessionKey)
     return reason
   }
 
@@ -669,28 +820,14 @@ export class FeishuBridge {
     const live = this.live.get(sessionKey)
     return {
       sessionId: live?.handle.agent.id,
-      model: live?.handle.agent.options?.model,
+      model: live ? agentSelection(live.handle.agent)?.model : undefined,
       running: this.running.has(sessionKey),
     }
   }
 
   /** Forget the persisted session so the next message starts a fresh one. */
   async reset(sessionKey: string): Promise<boolean> {
-    const had = this.live.has(sessionKey) || this.options.store.get(sessionKey) !== undefined
-    // Mark it unusable synchronously: `store.remove` is an async write, so a
-    // message arriving in between would otherwise resume the very session we
-    // are dropping (an archived one blocks forever).
-    this.poisoned.add(sessionKey)
-    // A fresh conversation follows the CONFIGURED route again: a `/model` pickup
-    // is scoped to the conversation it was typed in, and letting it survive
-    // /new meant the panel default could never take effect there (2026-11-16).
-    this.modelOverrides.delete(sessionKey)
-    this.routed.delete(sessionKey)
-    // `settleTurn: false` — reset is called from inside a finishing turn (the
-    // blocked branch), whose own result must not be replaced by a stop.
-    await this.stop(sessionKey, { settleTurn: false })
-    await this.options.store.remove(sessionKey)
-    return had
+    return this.clearSession(sessionKey)
   }
 
   /** Resume the persisted session, or create a fresh one. */
@@ -705,7 +842,9 @@ export class FeishuBridge {
     await this.options.store.load()
     const record = this.poisoned.has(sessionKey) ? undefined : this.options.store.get(sessionKey)
     const workspace = this.options.defaultWorkspace()
-    const meta = { cwd: workspace || undefined }
+    // `cwd: undefined` is not losslessly JSON-serializable, and core 0.3.0
+    // snapshots agent meta into the session; keep the key absent instead.
+    const meta: { cwd?: string } = workspace ? { cwd: workspace } : {}
     const selection = this.modelSelection(sessionKey)
     const agentOptions = selection
       ? {
@@ -825,11 +964,12 @@ export class FeishuBridge {
       // that should be dropped.
       createdAt: record?.createdAt ?? (this.options.now ?? Date.now)(),
     })
+    const readySelection = agentSelection(handle.agent)
     trace('agent-ready', {
       sessionKey,
       sessionId: handle.agent.id,
-      provider: handle.agent.options?.provider ?? null,
-      model: handle.agent.options?.model ?? null,
+      provider: readySelection?.provider ?? null,
+      model: readySelection?.model ?? null,
       workspace: workspace || null,
       resumed: Boolean(record),
     })
@@ -850,7 +990,11 @@ export class FeishuBridge {
   }
 
   /** Submit one user message and resolve with the assistant's final text. */
-  private runTurn(agent: Agent, request: TurnRequest): Promise<TurnResult> {
+  private runTurn(
+    agent: Agent,
+    request: TurnRequest,
+    options: { retryOnBlocked?: boolean } = {},
+  ): Promise<TurnResult> {
     const message: UserMessage = {
       id: asMessageId(randomUUID()),
       role: 'user',
@@ -864,7 +1008,6 @@ export class FeishuBridge {
       ],
       source: { kind: 'user' },
     }
-    const model = agent.options?.model
     // Newest request's usage; the footer reads it live while the projection is
     // still empty, and the seal prefers the projection once it has folded.
     const state: TurnState = {
@@ -887,7 +1030,18 @@ export class FeishuBridge {
     return new Promise<TurnResult>((resolve, reject) => {
       let buffer = ''
       let settled = false
+      let sawTurnEnd = false
       const toolNames = new Map<string, string>()
+      // A session's event bus is shared by every driver of that session (the
+      // DSH Web UI included), and `agent/assistant-stream` only identifies the
+      // agent. Bind this runTurn to the turn its own message gets: the
+      // matching `user/message` carries `message.id`, its turn number comes
+      // from the preceding `turn/start`. Without this, a foreign turn's
+      // assistant text and turn/end were treated as ours and sealed our card
+      // with the previous question's answer (live bug 2026-12-15).
+      let ownTurn: number | undefined
+      let candidateTurn: number | undefined
+      const ownAttempts = new Set<string>()
 
       const finish = (result: TurnResult) => {
         if (settled) return
@@ -915,6 +1069,14 @@ export class FeishuBridge {
           chunkType: frame.type === 'chunk' ? frame.chunk.type : null,
         })
         if (source.id !== agent.id) return
+        // `agent/assistant-stream` has no turn field on chunk/end frames; a
+        // turn only carries it on its `start` frame. Accept only attempts whose
+        // start belonged to the turn this runTurn owns.
+        if (frame.type === 'start') {
+          if (ownTurn !== undefined && frame.turn === ownTurn) ownAttempts.add(String(frame.attemptId))
+          return
+        }
+        if (frame.attemptId !== undefined && !ownAttempts.has(String(frame.attemptId))) return
         // NOTE: `end` closes ONE ATTEMPT, not the turn. A multi-step turn
         // (reasoning → tool call → tool result → next request → answer) emits
         // start/end per LLM request, so sealing here sealed the card after the
@@ -970,8 +1132,24 @@ export class FeishuBridge {
               name?: string
               arguments?: string
               error?: { name?: string; code?: string; reason?: string }
+              turn?: number
+              id?: string
             }
           | undefined
+        const eventTurn = typeof data?.turn === 'number' ? data.turn : undefined
+        if (event.type === 'turn/start') {
+          candidateTurn = eventTurn
+          return
+        }
+        if (event.type === 'user/message' && data?.id === message.id) {
+          ownTurn = candidateTurn
+          return
+        }
+        // Events from a different turn in the same session are not ours: a
+        // Web-UI turn running in parallel emits the same session/event stream.
+        // The `!== undefined` guard keeps old cores and test doubles (which do
+        // not stamp `turn` on events) working unchanged.
+        if (eventTurn !== undefined && (ownTurn === undefined || eventTurn !== ownTurn)) return
         if (event.type === 'assistant/message') {
           // Authoritative text for the step that just settled.
           const text = assistantText(data?.message)
@@ -1003,6 +1181,7 @@ export class FeishuBridge {
           return
         }
         if (event.type !== 'turn/end') return
+        sawTurnEnd = true
         const reason = data?.reason
         if (reason?.kind === 'error') {
           void sealCard('出错').then(() =>
@@ -1015,17 +1194,23 @@ export class FeishuBridge {
           return
         }
         if (reason?.kind === 'blocked') {
-          // The host vetoed the step before any request ran. The archived-session
-          // gate does this permanently, so resuming the same session would block
-          // every later message too and the bridge would look dead. Drop the
-          // mapping so the next message starts a fresh session, and say what
-          // happened instead of the meaningless "（本轮无输出）".
-          trace('turn-blocked', { sessionKey: request.sessionKey, sessionId: agent.id })
-          void this.reset(request.sessionKey)
-          void sealCard('已拦截').then(() =>
+          // The host vetoed the step before any request ran. `handleMessage`
+          // resets the mapping and automatically replays the turn once on a
+          // fresh session; only surface a failure if the fresh session is still
+          // blocked.
+          trace('turn-blocked', {
+            sessionKey: request.sessionKey,
+            sessionId: agent.id,
+            willRetry: Boolean(options.retryOnBlocked),
+          })
+          const status = options.retryOnBlocked ? '已切换新会话' : '已拦截'
+          const text = options.retryOnBlocked
+            ? ''
+            : '这个会话已被 Harness 归档（或宿主拦截了本次请求），已自动开新会话重试但仍被拦截。'
+          void sealCard(status).then(() =>
             finish({
               ...turnResult(false, 'blocked'),
-              text: '这个会话已被 Harness 归档（或宿主拦截了本次请求），已自动开新会话，请再发一次。',
+              text,
             }),
           )
           return
@@ -1038,7 +1223,7 @@ export class FeishuBridge {
       // turn would hang until the timeout.
       const onStatus = ({ agent: source, status }: { agent: Agent; status: string }) => {
         trace('status', { sessionKey: request.sessionKey, expected: agent.id, got: source?.id ?? null, status })
-        if (source.id !== agent.id || status !== 'idle') return
+        if (source.id !== agent.id || status !== 'idle' || sawTurnEnd) return
         // `/stop` disposes the agent, which drains it to idle — that is a stop,
         // not a completion, and the card must say so.
         const stopped = this.interrupted.delete(request.sessionKey)
@@ -1102,7 +1287,7 @@ export class FeishuBridge {
         text: timedOut && !buffer.trim()
           ? `（超过 ${Math.round(this.turnTimeout() / 60000)} 分钟未响应，已停止等待。可再发一条继续）`
           : buffer.trim() || NO_OUTPUT,
-        model,
+        model: agentSelection(agent)?.model,
         timedOut,
         carded: Boolean(card?.delivered),
         cardCreated: Boolean(card?.id),
@@ -1194,5 +1379,4 @@ export class FeishuBridge {
     for (const key of [...this.live.keys()]) await this.stop(key)
   }
 }
-
 

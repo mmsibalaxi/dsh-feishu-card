@@ -31,7 +31,13 @@ function makeWorld(
   /** Routes pinned through the core's `agent.model.select()`. */
   const selections: { provider: string; model: string; reasoningEffort?: string }[] = []
   /** The fake agents themselves, so a test can act like the chat UI. */
-  const agents: { options: { provider?: string; model?: string; reasoningEffort?: string } }[] = []
+  const agents: {
+    options: { provider?: string; model?: string; reasoningEffort?: string }
+    model?: {
+      current(): { provider: string; model: string; reasoningEffort?: string } | undefined
+      select(next: { provider: string; model: string; reasoningEffort?: string }): void
+    }
+  }[] = []
   /** Session ids the bridge asked to RESUME (a kept conversation). */
   const resumed: string[] = []
   /** Text delivered to each fake agent's `followup`. */
@@ -39,15 +45,20 @@ function makeWorld(
 
   /** One fake agent: enough of the real shape to drive a turn through. */
   const makeAgent = (id: string, agentOptions?: unknown) => {
+    let recorded = agentOptions as
+      | { provider: string; model: string; reasoningEffort?: string }
+      | undefined
     const agent = {
       id,
-      options: (agentOptions ?? {}) as { model?: string },
+      options: (agentOptions ?? {}) as { provider?: string; model?: string; reasoningEffort?: string },
       session: { id },
       ...(withModelHandle === false
         ? {}
         : {
             model: {
+              current: () => (recorded?.provider && recorded?.model ? { ...recorded } : undefined),
               select: (next: { provider: string; model: string; reasoningEffort?: string }) => {
+                recorded = { ...next }
                 selections.push(next)
               },
             },
@@ -233,6 +244,29 @@ describe('agent creation wiring ({{model}} regression)', () => {
     expect(world.selections).toEqual([])
   })
 
+  it('prefers agent.model.current() over frozen agent.options (core 0.3.0 behavior)', async () => {
+    const world = makeWorld({ model: { provider: 'magpie', model: 'auto/glm-5.3-flash' } })
+    await world.bridge.handleMessage({ sessionKey: 'oc_1', chatId: 'oc_1', text: 'hi' })
+
+    // Core 0.3.0 leaves agent.options frozen and records switches on agent.model.
+    world.agents[0].model!.select({ provider: 'magpie', model: 'auto/kimi-k3.1-pro' })
+    world.selections.length = 0
+
+    const result = await world.bridge.handleMessage({ sessionKey: 'oc_1', chatId: 'oc_1', text: '再看一眼' })
+    expect(world.selections).toEqual([])
+    expect(world.bridge.describe('oc_1').model).toBe('auto/kimi-k3.1-pro')
+    expect(result.model).toBe('auto/kimi-k3.1-pro')
+
+    const assemble = world.agentListeners.get('system-prompt/assemble')?.[0] as unknown as
+      | ((assembly: unknown, context: unknown, next: () => Promise<unknown>) => Promise<unknown>)
+      | undefined
+    const before = { sections: [], contexts: [], tools: [], variables: {} }
+    const after = (await assemble!(before, { agent: world.agents[0] }, async () => before)) as {
+      variables: { provider?: string; model?: string }
+    }
+    expect(after.variables).toEqual({ provider: 'magpie', model: 'auto/kimi-k3.1-pro' })
+  })
+
   it('a panel edit still beats a chat-level switch', async () => {
     const options: { model: { provider: string; model: string } | undefined } = {
       model: { provider: 'magpie', model: 'auto/glm-5.3-flash' },
@@ -269,6 +303,7 @@ describe('agent creation wiring ({{model}} regression)', () => {
     // Same agent (no rebuild, no lost history) — just re-routed.
     expect(world.created).toHaveLength(1)
     expect(world.selections).toEqual([{ provider: 'magpie', model: 'auto/kimi-k3.1-pro' }])
+    expect(world.bridge.describe('oc_1').model).toBe('auto/kimi-k3.1-pro')
   })
 
   it('falls back to rebuilding when the core has no live model handle', async () => {
@@ -344,6 +379,12 @@ describe('agent creation wiring ({{model}} regression)', () => {
     expect(channel.text).toContain('群聊')
     // Literal text: renderPrompt must not treat our prose as {{variables}}.
     expect(channel.interpolate).toBe(false)
+    // Core 0.3.0 copies `order` into `system/message`'s source.sections, which
+    // must be losslessly JSON-serializable; a missing order is `undefined` and
+    // fails every turn with
+    //   session event "system/message" carries non-JSON-serializable data
+    // (live failure 2026-12-14).
+    expect(Number.isFinite((channel as { order?: number }).order)).toBe(true)
   })
 
   it('leaves the prompt alone when the caller knows nothing about the chat', async () => {
@@ -695,13 +736,162 @@ describe('the turn boundary is turn/end, not the stream end frame', () => {
     expect(store.get('oc_w')?.workspace).toBe('D:\\workspace\\dsh-feishu')
   })
 
-  it('a blocked turn resets the session and says why', async () => {
+  it('proactively drops an archived session before creating a card and answers on the first turn', async () => {
     const listeners = new Map<string, ((p: never) => void)[]>()
+    const resumed: string[] = []
+    const created: string[] = []
+    const followUps: string[] = []
+    let cardCount = 0
+    const store = new SessionStore(
+      path.join(os.tmpdir(), `dsh-bridge-archived-${Date.now()}-${Math.random()}`, 'sessions.json'),
+    )
+    await store.load()
+    await store.put('oc_arch', { sessionId: 'sess_archived', workspace: 'D:\\work', updatedAt: Date.now() })
+
+    const bridge = new FeishuBridge(
+      {
+        logger: { info: () => undefined, warn: () => undefined, debug: () => undefined },
+        on(name: string, l: (p: never) => void) {
+          const list = listeners.get(name) ?? []
+          list.push(l)
+          listeners.set(name, list)
+          return () => undefined
+        },
+        get: (name: string) =>
+          name === 'workspaceRegistry' ? { archivedSessionIds: ['sess_archived'] } : undefined,
+        agents: {
+          async create(options: { sessionId: string }) {
+            created.push(options.sessionId)
+            const agent = {
+              id: options.sessionId,
+              options: {},
+              session: { id: options.sessionId },
+              followup(msg: { content: { text: string }[] }) {
+                followUps.push(msg.content.map((p) => p.text).join('\n'))
+                for (const l of listeners.get('session/event') ?? []) {
+                  l(agent.session, {
+                    type: 'assistant/message',
+                    data: { message: { role: 'assistant', content: [{ type: 'text', text: '在的！' }] } },
+                  } as never)
+                  l(agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } } as never)
+                }
+              },
+            }
+            return { agent, dispose: async () => undefined }
+          },
+          async resume(options: { resumeSessionId: string }) {
+            resumed.push(options.resumeSessionId)
+            throw new Error('should not resume archived session')
+          },
+        },
+      } as never,
+      {
+        store,
+        defaultWorkspace: () => 'D:\\work',
+        createCard: () => {
+          cardCount += 1
+          return {
+            id: `card_${cardCount}`,
+            text: '在的！',
+            delivered: true,
+            start: async () => undefined,
+            seal: async () => undefined,
+            abort: async () => undefined,
+            pushAnswer: () => undefined,
+            setAnswer: () => undefined,
+            pushReasoning: () => undefined,
+            pushTool: () => undefined,
+            newSegment: () => undefined,
+            toolStart: () => undefined,
+            toolEnd: () => undefined,
+          } as never
+        },
+      },
+    )
+
+    const result = await bridge.handleMessage({ sessionKey: 'oc_arch', chatId: 'oc_arch', text: '在吗' })
+    expect(resumed).toEqual([])
+    expect(created).toHaveLength(1)
+    expect(cardCount).toBe(1)
+    expect(result.reason).toBe('completed')
+    expect(result.text).toBe('在的！')
+    expect(followUps[0]).toContain('归档')
+    expect(followUps[0]).toContain('在吗')
+    expect(store.get('oc_arch')?.sessionId).toBe(created[0])
+  })
+
+  it('automatically replays once on a fresh session when a turn is blocked', async () => {
+    const listeners = new Map<string, ((p: never) => void)[]>()
+    const created: string[] = []
+    const followUps: string[] = []
+    const store = new SessionStore(
+      path.join(os.tmpdir(), `dsh-bridge-retry-${Date.now()}-${Math.random()}`, 'sessions.json'),
+    )
+    await store.load()
+    await store.put('oc_r', { sessionId: 'sess_old_blocked', workspace: 'D:\\work', updatedAt: Date.now() })
+
+    const makeAgent = (id: string, shouldBlock: boolean) => ({
+      id,
+      options: {},
+      session: { id },
+      followup(msg: { content: { text: string }[] }) {
+        followUps.push(msg.content.map((p) => p.text).join('\n'))
+        for (const l of listeners.get('session/event') ?? []) {
+          if (shouldBlock) {
+            l(this.session, { type: 'turn/end', data: { reason: { kind: 'blocked' } } } as never)
+          } else {
+            l(this.session, {
+              type: 'assistant/message',
+              data: { message: { role: 'assistant', content: [{ type: 'text', text: '新会话已回复' }] } },
+            } as never)
+            l(this.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } } as never)
+          }
+        }
+      },
+    })
+
+    const bridge = new FeishuBridge(
+      {
+        logger: { info: () => undefined, warn: () => undefined, debug: () => undefined },
+        on(name: string, l: (p: never) => void) {
+          const list = listeners.get(name) ?? []
+          list.push(l)
+          listeners.set(name, list)
+          return () => undefined
+        },
+        get: () => undefined,
+        agents: {
+          async create(options: { sessionId: string }) {
+            created.push(options.sessionId)
+            return { agent: makeAgent(options.sessionId, false), dispose: async () => undefined }
+          },
+          async resume(options: { resumeSessionId: string }) {
+            return { agent: makeAgent(options.resumeSessionId, true), dispose: async () => undefined }
+          },
+        },
+      } as never,
+      { store, defaultWorkspace: () => 'D:\\work' },
+    )
+
+    const result = await bridge.handleMessage({ sessionKey: 'oc_r', chatId: 'oc_r', text: '在吗' })
+    expect(created).toHaveLength(1)
+    expect(result.reason).toBe('completed')
+    expect(result.text).toBe('新会话已回复')
+    expect(followUps).toHaveLength(2)
+    expect(followUps[1]).toContain('已自动开启新会话')
+    expect(followUps[1]).toContain('在吗')
+    expect(store.get('oc_r')?.sessionId).toBe(created[0])
+  })
+
+  it('a blocked turn resets the session and gives up after one retry if still blocked', async () => {
+    const listeners = new Map<string, ((p: never) => void)[]>()
+    let attempts = 0
     const agent = {
       id: 'sess_blocked',
       options: {},
       session: { id: 'sess_blocked' },
       followup() {
+        attempts += 1
         for (const l of listeners.get('session/event') ?? []) {
           l(agent.session, { type: 'turn/end', data: { reason: { kind: 'blocked' } } } as never)
         }
@@ -733,6 +923,8 @@ describe('the turn boundary is turn/end, not the stream end frame', () => {
     )
 
     const result = await bridge.handleMessage({ sessionKey: 'oc_b', chatId: 'oc_b', text: 'hi' })
+    expect(attempts).toBe(2)
+    expect(result.reason).toBe('blocked')
     expect(result.text).toContain('已自动开新会话')
     expect(result.carded).toBe(false)
     // The mapping is gone, so the next message builds a fresh session.
@@ -917,5 +1109,130 @@ describe('per-turn card isolation', () => {
   })
 })
 
+describe('a foreign turn in the same session cannot feed a Feishu turn (2026-12-15)', () => {
+  it('only accepts session events and stream frames belonging to the turn its own message got', async () => {
+    const listeners = new Map<string, ((p: never) => void)[]>()
+    const card = {
+      text: '',
+      delivered: false,
+      id: 'card_shared',
+      pushAnswer(delta: string) {
+        this.text += delta
+        this.delivered = true
+      },
+      setAnswer(text: string) {
+        this.text = text
+        this.delivered = true
+      },
+      pushReasoning: () => undefined,
+      pushTool: () => undefined,
+      newSegment: () => undefined,
+      toolStart: () => undefined,
+      toolEnd: () => undefined,
+      start: async () => undefined,
+      seal: async () => undefined,
+      abort: async () => undefined,
+    }
+    let followedUp!: () => void
+    const followupSeen = new Promise<void>((resolve) => {
+      followedUp = resolve
+    })
+    let ownMessageId = ''
+    const agent = {
+      id: 'sess_shared',
+      options: {},
+      session: { id: 'sess_shared' },
+      followup(message: { id: string }) {
+        ownMessageId = message.id
+        followedUp()
+      },
+    }
+    const store = new SessionStore(
+      path.join(os.tmpdir(), `dsh-bridge-foreign-${Date.now()}-${Math.random()}`, 'sessions.json'),
+    )
+    const bridge = new FeishuBridge(
+      {
+        logger: { info: () => undefined, warn: () => undefined, debug: () => undefined },
+        on(name: string, listener: (p: never) => void) {
+          const list = listeners.get(name) ?? []
+          list.push(listener)
+          listeners.set(name, list)
+          return () => undefined
+        },
+        get: () => undefined,
+        agents: {
+          async create() {
+            return { agent, dispose: async () => undefined }
+          },
+          async resume() {
+            throw new Error('no session')
+          },
+        },
+      } as never,
+      { store, defaultWorkspace: () => 'D:\\work', createCard: () => card as never },
+    )
+    const pending = bridge.handleMessage({ sessionKey: 'oc_shared', chatId: 'oc_shared', text: '沙县小吃发券' })
+    await followupSeen
+
+    const emitSession = (type: string, data: unknown) => {
+      for (const listener of listeners.get('session/event') ?? []) {
+        listener(agent.session as never, { type, data } as never)
+      }
+    }
+    const emitFrame = (frame: unknown) => {
+      for (const listener of listeners.get('agent/assistant-stream') ?? []) {
+        listener({ agent, frame } as never)
+      }
+    }
+
+    // Somebody typed in the same DSH session through the Web UI: an unrelated
+    // turn is still streaming while the Feishu message only got queued.
+    emitFrame({ type: 'start', attemptId: 'attempt-old', revision: 1, turn: 2, step: 1 })
+    emitFrame({
+      type: 'chunk',
+      attemptId: 'attempt-old',
+      index: 0,
+      time: 1,
+      chunk: { type: 'text-delta', text: '上一轮排查答案' },
+    })
+    emitSession('step/start', { turn: 2, step: 1 })
+    emitSession('assistant/message', {
+      turn: 2,
+      step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: '上一轮排查答案' }] },
+    })
+    emitSession('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(card.text).toBe('')
+
+    // The queued Feishu message finally owns the next turn (number 3).
+    emitSession('turn/start', { turn: 3 })
+    emitSession('step/start', { turn: 3, step: 1 })
+    emitSession('user/message', {
+      id: ownMessageId,
+      role: 'user',
+      content: [{ type: 'text', text: '沙县小吃发券' }],
+      source: { kind: 'user' },
+    })
+    emitFrame({ type: 'start', attemptId: 'attempt-own', revision: 2, turn: 3, step: 1 })
+    emitFrame({
+      type: 'chunk',
+      attemptId: 'attempt-own',
+      index: 0,
+      time: 2,
+      chunk: { type: 'text-delta', text: '新答案' },
+    })
+    emitSession('assistant/message', {
+      turn: 3,
+      step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: '新答案' }] },
+    })
+    emitSession('turn/end', { turn: 3, reason: { kind: 'completed' } })
+
+    const result = await pending
+    expect(result.text).toBe('新答案')
+    expect(card.text).toBe('新答案')
+  })
+})
 
 

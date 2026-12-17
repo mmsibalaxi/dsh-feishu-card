@@ -4,6 +4,19 @@ import { StreamingCard } from './card/streaming.ts';
 import type { SessionStore } from './sessions.ts';
 import { type ResetPolicy } from './session-reset.ts';
 /**
+ * Read the route a live agent is actually using.
+ *
+ * Core >= 0.3.0 records switches via `agent.model.select()` and updates
+ * `agent.model.current()` while leaving construction-time `agent.options`
+ * frozen; older cores and test fakes lack `current()` and expose only
+ * `agent.options`.
+ */
+export declare function agentSelection(agent: Agent): {
+    provider?: string;
+    model?: string;
+    reasoningEffort?: string;
+} | undefined;
+/**
  * Text blocks of one assistant message, in order.
  *
  * A step's message carries reasoning, text and tool-call blocks; only the text
@@ -211,6 +224,16 @@ export declare class FeishuBridge {
     constructor(ctx: Context, options: BridgeOptions);
     /** Serialize turns per conversation so a chat never runs two agents at once. */
     private enqueue;
+    /**
+     * Wait out a turn this bridge did not start in the same session.
+     *
+     * `enqueue` only orders Feishu requests: a turn typed in the DSH Web UI
+     * drives the same Agent directly, so a Feishu message can arrive mid-turn.
+     * `agent.followup` then merely queues the message for the next turn. If this
+     * bridge creates its card and session listeners now, they watch the foreign
+     * turn's events and settle on its answer (live bug 2026-12-15).
+     */
+    private waitForAgentIdle;
     handleMessage(request: TurnRequest): Promise<TurnResult>;
     /**
      * Who opened the turn running in this conversation right now.
@@ -255,6 +278,20 @@ export declare class FeishuBridge {
     private configRouteKey;
     /** Refresh the session's "last message" stamp (drives the idle reset clock). */
     private touchSession;
+    /**
+     * Drop a conversation's live agent, route state, and persisted session mapping.
+     *
+     * Shared by `/new`, idle/daily rollovers, and archived-session recovery so
+     * none of them can diverge or leak stale state.
+     */
+    private clearSession;
+    /** Whether the host's workspace registry marks `sessionId` archived. */
+    private isSessionArchived;
+    /**
+     * Drop an archived session before creating any card or calling the agent, so
+     * the user's message runs straight on a new session on the first try.
+     */
+    private dropIfArchived;
     /**
      * Drop a conversation's session when the reset policy says it is stale.
      *

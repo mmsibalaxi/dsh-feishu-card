@@ -18,6 +18,11 @@ import { homedir } from 'node:os'
 const home = process.env.DSH_HOME || path.join(homedir(), '.dsh')
 const file = path.join(home, 'feishu-card', 'trace.log')
 
+/** Keep live trace bounded (~10 MiB total across active + 1 rotated file). */
+export const MAX_TRACE_BYTES = 5 * 1024 * 1024
+
+const trackedBytes = new Map<string, number>()
+
 /**
  * Never trace from inside a test run.
  *
@@ -33,17 +38,59 @@ const enabled = !underTest || process.env.FEISHU_CARD_TRACE === '1'
 
 let counter = 0
 
+function currentSize(targetFile: string): number {
+  const cached = trackedBytes.get(targetFile)
+  if (cached !== undefined) return cached
+  try {
+    const size = fs.statSync(targetFile).size
+    trackedBytes.set(targetFile, size)
+    return size
+  } catch {
+    trackedBytes.set(targetFile, 0)
+    return 0
+  }
+}
+
+/**
+ * Append one JSONL trace line, rotating `targetFile` to `${targetFile}.1`
+ * once appending `line` would exceed `maxBytes`.
+ */
+export function appendTraceLine(
+  targetFile: string,
+  line: string,
+  maxBytes: number = MAX_TRACE_BYTES,
+): void {
+  const payload = `${line}\n`
+  const bytes = Buffer.byteLength(payload, 'utf8')
+  try {
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true })
+    let size = currentSize(targetFile)
+    if (maxBytes > 0 && size > 0 && size + bytes > maxBytes) {
+      try {
+        size = fs.statSync(targetFile).size
+      } catch {
+        size = 0
+      }
+      if (size > 0 && size + bytes > maxBytes) {
+        const backup = `${targetFile}.1`
+        fs.rmSync(backup, { force: true })
+        fs.renameSync(targetFile, backup)
+        size = 0
+      }
+    }
+    fs.appendFileSync(targetFile, payload)
+    trackedBytes.set(targetFile, size + bytes)
+  } catch {
+    // A trace failure is never worth failing a turn over.
+  }
+}
+
 /** Record one event. `data` must be JSON-serializable (strings/numbers/bools). */
 export function trace(event: string, data: Record<string, unknown> = {}): void {
   if (!enabled) return
   counter += 1
   const line = JSON.stringify({ t: new Date().toISOString(), n: counter, event, ...data })
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.appendFileSync(file, `${line}\n`)
-  } catch {
-    // A trace failure is never worth failing a turn over.
-  }
+  appendTraceLine(file, line)
   if (process.env.FEISHU_CARD_DEBUG) console.log(`[feishu-card] ${line}`)
 }
 
@@ -55,7 +102,9 @@ export function tracePath(): string {
 /** Truncate the trace (used by tests and by /doctor). */
 export function resetTrace(): void {
   try {
+    trackedBytes.delete(file)
     fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.rmSync(`${file}.1`, { force: true })
     fs.writeFileSync(file, '')
   } catch {
     // ignore

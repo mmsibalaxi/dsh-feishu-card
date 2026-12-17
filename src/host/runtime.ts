@@ -14,7 +14,7 @@ import { statSync } from 'node:fs'
 import * as Lark from '@larksuiteoapi/node-sdk'
 import type { Context } from '@deepseek-ai/cordis'
 import { decideAccess, describeDeny } from './access.ts'
-import { FeishuBridge } from './bridge.ts'
+import { agentSelection, FeishuBridge } from './bridge.ts'
 import type { TurnEnd } from './bridge.ts'
 import { FeishuGateway, type GatewayOptions } from './gateway.ts'
 import { Dedup, normalizeInbound, sessionKeyFor, type NormalizedMessage, type RawFeishuAttachment, type RawFeishuMessage, type RawMention } from './messages.ts'
@@ -426,7 +426,7 @@ export function createRuntime(
         // The panel's header repeats the model, shortened the same way the
         // footer shortens it, plus the reasoning-round and tool counts.
         panelModel: () => {
-          const model = agent.options?.model || read().model || undefined
+          const model = agentSelection(agent)?.model || read().model || undefined
           return model ? shortModelId(model) : undefined
         },
         panelRounds: () => state.rounds,
@@ -438,7 +438,7 @@ export function createRuntime(
           // standing in while the projection is still empty, which is the whole
           // streaming window.
           const live = read()
-          const model = agent.options?.model || live.model || undefined
+          const model = agentSelection(agent)?.model || live.model || undefined
           const projected = readUsage(
             ctx,
             agent,
